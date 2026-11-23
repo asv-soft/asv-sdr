@@ -650,7 +650,7 @@ public class LimeSdrIfr6000Device : LimeSdrCustomDevice, ILimeSdrIfr6000Device
     public async Task<(bool Width, bool Spacing)> ReadModeSReplyWidthAndSpacing()
     {
         var reg = await ReadCustomRegister(PulseSWidthAndSpacing, DisposeCancel).ConfigureAwait(false);
-        return ((reg & 0x2) != 0, (reg & 0x1) != 0);
+        return (Width: (reg & 0x0001) != 0, Spacing: (reg & 0x0002) != 0);
     }
 
     public Task SetModeSWindowOffset(double offsetUs)

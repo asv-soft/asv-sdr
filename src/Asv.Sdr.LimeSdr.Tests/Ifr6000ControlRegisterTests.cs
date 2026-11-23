@@ -116,6 +116,24 @@ public sealed class Ifr6000ControlRegisterTests
     }
 
     [Theory]
+    [InlineData(0x0000, false, false)]
+    [InlineData(0x0001, true, false)]
+    [InlineData(0x0002, false, true)]
+    [InlineData(0x0003, true, true)]
+    [InlineData(0xFFFC, false, false)]
+    public async Task ReadModeSReplyWidthAndSpacing_DecodesBothFlagsFromOneRegisterRead(
+        ushort value, bool width, bool spacing)
+    {
+        using var fixture = new Fixture(0);
+        fixture.Registers.Seed(0x0332, value);
+
+        var status = await fixture.Device.ReadModeSReplyWidthAndSpacing();
+
+        Assert.Equal((width, spacing), status);
+        Assert.Equal((ushort)0x0332, Assert.Single(fixture.Registers.Reads));
+    }
+
+    [Theory]
     [InlineData("reset")]
     [InlineData("select")]
     [InlineData("ac")]
@@ -512,6 +530,7 @@ public sealed class Ifr6000ControlRegisterTests
 
         public RegisterEditor(ushort value) => _applied[0x0306] = value;
         public ushort Read(ushort address) => _applied.GetValueOrDefault(address);
+        public void Seed(ushort address, ushort value) => _applied[address] = value;
 
         public void ClearTrace()
         {

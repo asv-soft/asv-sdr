@@ -62,6 +62,13 @@ public interface ILimeSdrIfr6000Device : ILimeSdrCustomDevice
     Task WriteModeSControl(bool modeSP5SlsPulseEn, bool modeSP5SlsPulseAtt);
     Task<float> ReadModeSReplyDelay();
     Task<float> ReadModeSReplyJitter();
+    /// <summary>Reads the Mode S reply pulse width and spacing flags from bits 0 and 1 of FPGA register 0x0332.</summary>
+    /// <remarks>
+    /// The FPGA publishes both flags at the end of a batch of 200 Mode S interrogations.
+    /// Each flag is cleared if at least 10 accepted replies fail its check.
+    /// The caller must confirm that a fresh batch has completed before evaluating the flags.
+    /// </remarks>
+    /// <returns>The width and spacing results. A value of <c>true</c> indicates a passed check.</returns>
     Task<(bool Width, bool Spacing)> ReadModeSReplyWidthAndSpacing();
     Task SetModeSWindowOffset(double offsetUs);
     Task<bool> WriteUfMessage(ModeSUFormatBase msg);
