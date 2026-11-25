@@ -162,6 +162,30 @@ namespace Asv.Sdr.LimeSdr
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
     public delegate void LogCallBack(LogLevel level, string msg);
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Ansi)]
+    internal struct LmsDeviceInfoNative
+    {
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string DeviceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string ExpansionName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 16)]
+        public string FirmwareVersion;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 16)]
+        public string HardwareVersion;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 16)]
+        public string ProtocolVersion;
+        public ulong BoardSerialNumber;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 16)]
+        public string GatewareVersion;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string GatewareTargetBoard;
+    }
+
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    [return: MarshalAs(UnmanagedType.I1)]
+    internal delegate bool LmsProgrammingCallback(int bytesSent, int totalBytes, IntPtr message);
+
     /// <summary>
     /// DLl from here https://downloads.myriadrf.org/project/limesuite/20.10/
     /// </summary>
@@ -730,6 +754,21 @@ namespace Asv.Sdr.LimeSdr
 
         [DllImport("LimeSuite", EntryPoint = "LMS_GetDeviceInfo", CallingConvention = CallingConvention.Cdecl)]
         public static extern unsafe void* LMS_GetDeviceInfo(IntPtr device);
+
+        // LimeSuite.h defines lms_name_t as an inline array of 16 native chars.
+        internal const int LmsNameSize = 16;
+
+        [DllImport("LimeSuite", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern unsafe int LMS_GetProgramModes(IntPtr device, byte* list);
+
+        [DllImport("LimeSuite", CallingConvention = CallingConvention.Cdecl, ExactSpelling = true)]
+        internal static extern unsafe int LMS_Program(
+            IntPtr device,
+            byte* data,
+            nuint size,
+            [MarshalAs(UnmanagedType.LPStr)] string mode,
+            LmsProgrammingCallback? callback
+        );
 
         [DllImport("LimeSuite", EntryPoint = "LMS_SaveConfig", CallingConvention = CallingConvention.Cdecl)]
         public static extern unsafe int LMS_SaveConfig(IntPtr device, string fileName);

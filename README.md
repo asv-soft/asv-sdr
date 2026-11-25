@@ -100,6 +100,26 @@ dotnet pack src/Asv.Sdr.SignalHound/Asv.Sdr.SignalHound.csproj -c Release
 On Windows, the repository also contains `build.bat`, which updates project
 versions from the latest Git tag, restores, builds, and packs the main packages.
 
+## LimeSDR Flash Utility
+
+Run these commands from the repository root. Replace `SERIAL` with the serial
+shown by `list`, or pass the full connection string in quotes.
+
+```bash
+dotnet build src/Asv.Sdr.LimeSdr.Cli -c Release
+dotnet src/Asv.Sdr.LimeSdr.Cli/bin/Release/net10.0/asv-limeflash.dll list
+dotnet src/Asv.Sdr.LimeSdr.Cli/bin/Release/net10.0/asv-limeflash.dll info SERIAL
+dotnet src/Asv.Sdr.LimeSdr.Cli/bin/Release/net10.0/asv-limeflash.dll flash SERIAL "path/to/gateware.bit"
+```
+
+Use a matching binary image for USB programming. For LimeSDR Mini v2, use the
+`.bit` image. An active write runs to completion, including after Ctrl+C. After
+a successful write, fully disconnect power, reconnect the board, and run `info`
+to confirm the gateware version.
+
+Windows x64 builds include the repository's LimeSuite DLL. On other platforms,
+make a compatible LimeSuite library available to the native loader.
+
 ## Quick Start
 
 Read the [Getting Started guide](https://asv.me/asv-sdr/getting-started.html) for a

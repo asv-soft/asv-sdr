@@ -5,6 +5,7 @@ using System.Linq;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Threading;
+using System.Threading.Channels;
 using System.Threading.Tasks;
 using Asv.Common;
 using Microsoft.Extensions.Logging;
@@ -65,12 +66,24 @@ namespace Asv.Sdr.LimeSdr
             var str = LMS_GetLibraryVersion();
             return str == null ? string.Empty : Marshal.PtrToStringAnsi((IntPtr)str) ?? string.Empty;
         }
+
+        /// <summary>Opens a device for programming without resetting or initializing the RF path.</summary>
+        /// <param name="deviceId">A device identifier returned by <see cref="GetAvailableDevices"/>.</param>
+        /// <param name="logFactory">The optional logger factory for the programming session.</param>
+        public static LimeSdrDevice OpenForProgramming(string deviceId, ILoggerFactory? logFactory = null)
+        {
+            ArgumentException.ThrowIfNullOrWhiteSpace(deviceId);
+            var logger = logFactory?.CreateLogger<LimeSdrDevice>()
+                ?? LmsLogManager.GetLogger(nameof(LimeSdrDevice));
+            return new LimeSdrDevice(deviceId, true, logger, initialize: false, ignoreLogLmsParams: []);
+        }
         
 
         #endregion
         
         private readonly IntPtr _device;
         private readonly TaskFactory _taskFactory;
+        private readonly object _deviceLifetimeSync = new();
         private readonly List<ILmsStream> _streamList = new(4);
         private readonly bool _isThreadSafe;
         private readonly HashSet<string> _ignoreLogLmsParams;
@@ -95,6 +108,17 @@ namespace Asv.Sdr.LimeSdr
             
         }
         public LimeSdrDevice(string deviceId, bool isThreadSave,ILogger logger, params LMS7Parameter[] ignoreLogLmsParams)
+            : this(deviceId, isThreadSave, logger, true, ignoreLogLmsParams)
+        {
+        }
+
+        private LimeSdrDevice(
+            string deviceId,
+            bool isThreadSave,
+            ILogger logger,
+            bool initialize,
+            LMS7Parameter[] ignoreLogLmsParams
+        )
         {
             ArgumentNullException.ThrowIfNull(logger);
             _ = NativeLoggingInitialized.Value;
@@ -109,7 +133,13 @@ namespace Asv.Sdr.LimeSdr
 
             Disposable.AddAction(() =>
             {
-                foreach (var stream in _streamList.ToArray())
+                ILmsStream[] streams;
+                // Wait for any in-flight FPGA flash operation before closing the device handle.
+                lock (_deviceLifetimeSync)
+                {
+                    streams = _streamList.ToArray();
+                }
+                foreach (var stream in streams)
                 {
                     stream.Dispose();
                 }
@@ -125,7 +155,7 @@ namespace Asv.Sdr.LimeSdr
                 : Task.Factory;
             for (var attempt = 1; ; attempt++)
             {
-                var initialization = TryInitializeDevice(attempt);
+                var initialization = TryOpenDevice(attempt, initialize);
                 if (initialization.Failure is null)
                 {
                     _device = initialization.Device;
@@ -176,7 +206,7 @@ namespace Asv.Sdr.LimeSdr
             }
         }
 
-        private DeviceInitializationAttempt TryInitializeDevice(int attempt)
+        private DeviceInitializationAttempt TryOpenDevice(int attempt, bool initialize)
         {
             var candidate = IntPtr.Zero;
             var details = $"constructorAttempt={attempt}";
@@ -189,6 +219,11 @@ namespace Asv.Sdr.LimeSdr
             if (openResult.ResultCode != 0)
             {
                 return new DeviceInitializationAttempt(IntPtr.Zero, openResult);
+            }
+
+            if (!initialize)
+            {
+                return new DeviceInitializationAttempt(candidate, null);
             }
 
             var resetResult = ExecuteNativeOperation(
@@ -254,6 +289,213 @@ namespace Asv.Sdr.LimeSdr
 
         public string DeviceId { get; }
         public IntPtr DeviceHandle => _device;
+
+        #region Programming
+
+        private const string FpgaFlashMode = "FPGA FLASH";
+
+        /// <inheritdoc/>
+        public Task<LimeSdrDeviceInfo> GetDeviceInfo(CancellationToken cancel = default)
+        {
+            return ScheduleProgrammingOperation(_ => ReadDeviceInfo(), cancel);
+        }
+
+        /// <inheritdoc/>
+        public Task<IReadOnlyList<string>> GetProgramModes(CancellationToken cancel = default)
+        {
+            return ScheduleProgrammingOperation(_ => ReadProgramModes(), cancel);
+        }
+
+        /// <inheritdoc/>
+        public async Task<LimeSdrProgrammingResult> ProgramFpgaFlash(
+            ReadOnlyMemory<byte> image,
+            IProgress<LimeSdrProgrammingProgress>? progress = null,
+            CancellationToken cancel = default
+        )
+        {
+            if (image.IsEmpty)
+            {
+                throw new ArgumentException("The gateware image is empty.", nameof(image));
+            }
+
+            if (progress is null)
+            {
+                return await ScheduleProgrammingOperation(
+                    token => WriteFpgaFlash(image, null, token),
+                    cancel
+                ).ConfigureAwait(false);
+            }
+
+            // Progress observers run off the device thread and can skip intermediate transfer updates.
+            var updates = Channel.CreateBounded<LimeSdrProgrammingProgress>(
+                new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropOldest }
+            );
+            var report = ReportProgrammingProgress(updates.Reader, progress);
+            try
+            {
+                return await ScheduleProgrammingOperation(
+                    token => WriteFpgaFlash(image, updates.Writer, token),
+                    cancel
+                ).ConfigureAwait(false);
+            }
+            finally
+            {
+                updates.Writer.Complete();
+                await report.ConfigureAwait(false);
+            }
+        }
+
+        private async Task<T> ScheduleProgrammingOperation<T>(
+            Func<CancellationToken, T> operation,
+            CancellationToken cancel
+        )
+        {
+            ThrowIfDisposed();
+            using var lifetime = CancellationTokenSource.CreateLinkedTokenSource(cancel, DisposeCancel);
+            ThrowIfDisposed();
+            var token = lifetime.Token;
+            token.ThrowIfCancellationRequested();
+
+            // The scheduler can discard queued tasks when disposed.
+            var awaitingStart = 1;
+            var canceledBeforeStart = new TaskCompletionSource<T>(TaskCreationOptions.RunContinuationsAsynchronously);
+            using var registration = token.Register(() =>
+            {
+                if (Interlocked.Exchange(ref awaitingStart, 0) == 1)
+                {
+                    canceledBeforeStart.TrySetCanceled(token);
+                }
+            });
+
+            var scheduled = _taskFactory.StartNew(() =>
+            {
+                lock (_deviceLifetimeSync)
+                {
+                    Interlocked.Exchange(ref awaitingStart, 0);
+                    token.ThrowIfCancellationRequested();
+                    ThrowIfDisposed();
+                    return operation(token);
+                }
+            }, token);
+            var completed = await Task.WhenAny(scheduled, canceledBeforeStart.Task).ConfigureAwait(false);
+            return await completed.ConfigureAwait(false);
+        }
+
+        private unsafe IReadOnlyList<string> ReadProgramModes()
+        {
+            var count = LMS_GetProgramModes(_device, null);
+            if (count < 0)
+            {
+                Check(count, nameof(LMS_GetProgramModes));
+            }
+            if (count == 0)
+            {
+                return Array.Empty<string>();
+            }
+
+            var buffer = new byte[checked(count * LmsNameSize)];
+            fixed (byte* list = buffer)
+            {
+                count = LMS_GetProgramModes(_device, list);
+            }
+            if (count < 0)
+            {
+                Check(count, nameof(LMS_GetProgramModes));
+            }
+            if (count > buffer.Length / LmsNameSize)
+            {
+                throw new InvalidOperationException("LimeSuite returned more programming modes than expected.");
+            }
+
+            var modes = new string[count];
+            for (var i = 0; i < modes.Length; i++)
+            {
+                var name = buffer.AsSpan(i * LmsNameSize, LmsNameSize);
+                var end = name.IndexOf((byte)0);
+                modes[i] = Encoding.ASCII.GetString(end < 0 ? name : name[..end]);
+            }
+            return Array.AsReadOnly(modes);
+        }
+
+        private unsafe LimeSdrDeviceInfo ReadDeviceInfo()
+        {
+            var address = (IntPtr)LMS_GetDeviceInfo(_device);
+            Check(address == IntPtr.Zero ? -1 : 0, nameof(LMS_GetDeviceInfo));
+            var info = Marshal.PtrToStructure<LmsDeviceInfoNative>(address);
+            return new LimeSdrDeviceInfo(
+                info.DeviceName,
+                info.ExpansionName,
+                info.FirmwareVersion,
+                info.HardwareVersion,
+                info.ProtocolVersion,
+                info.BoardSerialNumber,
+                info.GatewareVersion,
+                info.GatewareTargetBoard
+            );
+        }
+
+        private unsafe LimeSdrProgrammingResult WriteFpgaFlash(
+            ReadOnlyMemory<byte> image,
+            ChannelWriter<LimeSdrProgrammingProgress>? updates,
+            CancellationToken cancel
+        )
+        {
+            if (_streamList.Count != 0)
+            {
+                throw new InvalidOperationException("Dispose all LimeSDR streams before programming FPGA flash.");
+            }
+            if (!ReadProgramModes().Contains(FpgaFlashMode, StringComparer.Ordinal))
+            {
+                throw new NotSupportedException($"LimeSDR '{DeviceId}' does not advertise the {FpgaFlashMode} mode.");
+            }
+
+            LmsProgrammingCallback? callback = updates is null
+                ? null
+                : (bytesSent, totalBytes, message) =>
+                {
+                    updates.TryWrite(new LimeSdrProgrammingProgress(
+                        bytesSent,
+                        totalBytes,
+                        Marshal.PtrToStringAnsi(message) ?? string.Empty
+                    ));
+                    // Allow the native erase and write sequence to finish once it has started.
+                    return false;
+                };
+
+            using var pin = image.Pin();
+            if (pin.Pointer == null)
+            {
+                throw new ArgumentException("The gateware image could not be pinned.", nameof(image));
+            }
+            cancel.ThrowIfCancellationRequested();
+            var result = ExecuteNativeOperation(
+                nameof(LMS_Program),
+                $"mode={FpgaFlashMode} sizeBytes={image.Length}",
+                1,
+                () => LMS_Program(_device, (byte*)pin.Pointer, (nuint)image.Length, FpgaFlashMode, callback)
+            );
+            return new LimeSdrProgrammingResult(result.ResultCode, result.ResultCode == 0 ? null : result.NativeError);
+        }
+
+        private async Task ReportProgrammingProgress(
+            ChannelReader<LimeSdrProgrammingProgress> updates,
+            IProgress<LimeSdrProgrammingProgress> progress
+        )
+        {
+            try
+            {
+                await foreach (var update in updates.ReadAllAsync().ConfigureAwait(false))
+                {
+                    progress.Report(update);
+                }
+            }
+            catch (Exception error)
+            {
+                _logger.LogWarning(error, "Could not report LimeSDR programming progress for {DeviceId}", DeviceId);
+            }
+        }
+
+        #endregion
 
         public Task Reset( CancellationToken cancel)
         {
@@ -606,7 +848,10 @@ namespace Asv.Sdr.LimeSdr
         {
             return _taskFactory.StartNew(() =>
             {
-                _streamList.Remove(strm);
+                lock (_deviceLifetimeSync)
+                {
+                    _streamList.Remove(strm);
+                }
             });
         }
 
@@ -614,15 +859,18 @@ namespace Asv.Sdr.LimeSdr
         {
             return _taskFactory.StartNew(() =>
             {
-                if (IsDisposed) return null;
-                _logger.ZLogInformation($"Create new stream {type:G}{channel} buff:{bufferLength}, throughputVsLatency:{throughputVsLatency}");
-                var strm = new LmsStream(_taskFactory,  type, channel, _device, DeviceId, bufferLength, throughputVsLatency, new lms_stream_meta_t
+                lock (_deviceLifetimeSync)
                 {
-                    flushPartialPacket = flushPartialPacket,
-                    waitForTimestamp = waitForTimestamp,
-                },_isThreadSafe, DestroyStream, _logger);
-                _streamList.Add(strm);
-                return (ILmsStream)strm;
+                    if (IsDisposed) return null;
+                    _logger.ZLogInformation($"Create new stream {type:G}{channel} buff:{bufferLength}, throughputVsLatency:{throughputVsLatency}");
+                    var strm = new LmsStream(_taskFactory,  type, channel, _device, DeviceId, bufferLength, throughputVsLatency, new lms_stream_meta_t
+                    {
+                        flushPartialPacket = flushPartialPacket,
+                        waitForTimestamp = waitForTimestamp,
+                    },_isThreadSafe, DestroyStream, _logger);
+                    _streamList.Add(strm);
+                    return (ILmsStream)strm;
+                }
             }, cancel)!;
         }
 

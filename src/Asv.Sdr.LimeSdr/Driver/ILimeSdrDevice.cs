@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Threading;
 using System.Threading.Tasks;
 
@@ -66,9 +67,56 @@ namespace Asv.Sdr.LimeSdr
 
     }
 
+    /// <summary>A snapshot of the connected device's identification and versions.</summary>
+    public sealed record LimeSdrDeviceInfo(
+        string DeviceName,
+        string ExpansionName,
+        string FirmwareVersion,
+        string HardwareVersion,
+        string ProtocolVersion,
+        ulong BoardSerialNumber,
+        string GatewareVersion,
+        string GatewareTargetBoard
+    );
+
+    /// <summary>The number of bytes transferred, the total, and the status message from LimeSuite.</summary>
+    public readonly record struct LimeSdrProgrammingProgress(int BytesSent, int TotalBytes, string Message);
+
+    /// <summary>The native programming return code and error text, when available.</summary>
+    public sealed record LimeSdrProgrammingResult(int NativeResultCode, string? ErrorMessage)
+    {
+        public bool IsSuccess => NativeResultCode == 0;
+    }
+
     public interface ILimeSdrDevice:IDisposable
     {
         string DeviceId { get; }
+
+        /// <summary>Reads device identification and version information from LimeSuite.</summary>
+        Task<LimeSdrDeviceInfo> GetDeviceInfo(CancellationToken cancel = default) =>
+            Task.FromException<LimeSdrDeviceInfo>(new NotSupportedException());
+
+        /// <summary>Gets the programming modes advertised by the device.</summary>
+        Task<IReadOnlyList<string>> GetProgramModes(CancellationToken cancel = default) =>
+            Task.FromResult<IReadOnlyList<string>>(Array.Empty<string>());
+
+        /// <summary>Writes a binary gateware image to FPGA flash through LimeSuite.</summary>
+        /// <param name="image">
+        /// The board-specific image for USB programming. For LimeSDR Mini v2, use the USB <c>.bit</c> image.
+        /// Keep the buffer unchanged until the task completes.
+        /// </param>
+        /// <param name="progress">
+        /// Receives the latest native transfer progress. Reports may be coalesced, and handlers should return promptly.
+        /// </param>
+        /// <param name="cancel">Cancels the operation while it is waiting to start writing.</param>
+        /// <returns>The result returned by LimeSuite. Check the loaded gateware version after a power cycle.</returns>
+        /// <remarks>Dispose any open RX and TX streams before programming.</remarks>
+        Task<LimeSdrProgrammingResult> ProgramFpgaFlash(
+            ReadOnlyMemory<byte> image,
+            IProgress<LimeSdrProgrammingProgress>? progress = null,
+            CancellationToken cancel = default
+        ) => Task.FromException<LimeSdrProgrammingResult>(new NotSupportedException());
+
         Task<int> GetChannelNumbers(LmsChannel channel, CancellationToken cancel);
         Task<double> GetChipTemperature(CancellationToken cancel);
         Task SetGFIRLPF(LmsChannel type, uint channel, bool enable, double bandwidth, CancellationToken cancel);
