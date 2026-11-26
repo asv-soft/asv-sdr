@@ -341,11 +341,19 @@ public abstract class ModeSDFormatBase : ModeSFormatBase
     {
         var buff = buffer[(pos / 8)..];
 
-        if (Bds != null)
+        if (Bds is { } requested)
         {
+            // ICAO Annex 10, Vol. IV, 3.1.2.6.11.2.4.1 and 3.1.2.8.4 use an all-zero field for an unserviced register.
+            var bdsLength = requested.GetByteSize();
+            if (buff.Length >= bdsLength && buff[..bdsLength].IndexOfAnyExcept((byte)0) < 0)
+            {
+                requested = new BdsAny(0, 0);
+            }
+
             try
             {
-                Bds.Deserialize(ref buff);
+                requested.Deserialize(ref buff);
+                Bds = requested;
                 pos = (buffer.Length - buff.Length) * 8;
                 return;
             }

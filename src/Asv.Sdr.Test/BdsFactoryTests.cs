@@ -6,6 +6,46 @@ namespace Asv.Sdr.Test
 {
     public class BdsFactoryTests
     {
+        [Theory]
+        [InlineData(16, 0x30)]
+        [InlineData(20, 0x30)]
+        [InlineData(20, 0x40)]
+        [InlineData(21, 0x20)]
+        [InlineData(21, 0x30)]
+        public void Deserialize_EmptyRequestedBds_PreservesRawField(int format, int bdsCode)
+        {
+            const uint icao = 0x123456;
+            Func<ModeSDFormatBase> createReply = format switch
+            {
+                16 => () => new ModeSDF16(),
+                20 => () => new ModeSDF20(),
+                21 => () => new ModeSDF21(),
+                _ => throw new ArgumentOutOfRangeException(nameof(format))
+            };
+            var transmitted = createReply();
+            transmitted.IcaoAddress = icao;
+            var frame = new byte[transmitted.GetByteSize()];
+            Span<byte> output = frame;
+            transmitted.Serialize(ref output);
+
+            var received = createReply();
+            received.Bds = bdsCode switch
+            {
+                0x20 => new Bds20(),
+                0x30 => new Bds30(),
+                0x40 => new Bds40(),
+                _ => throw new ArgumentOutOfRangeException(nameof(bdsCode))
+            };
+            ReadOnlySpan<byte> input = frame;
+            received.Deserialize(ref input);
+
+            var field = Assert.IsType<BdsAny>(received.Bds);
+            Assert.Equal(0, field.DataSelector);
+            Assert.Equal(new byte[7], field.Data);
+            Assert.Equal(icao, received.IcaoAddress);
+            Assert.Equal(0, input.Length);
+        }
+
         [Fact]
         public void GetBds_Bds50RejectedAfterDeserialization_ReturnsOnlyBds60()
         {
