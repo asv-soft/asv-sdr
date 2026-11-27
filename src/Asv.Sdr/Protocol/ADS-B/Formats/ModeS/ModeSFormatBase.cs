@@ -343,9 +343,11 @@ public abstract class ModeSDFormatBase : ModeSFormatBase
 
         if (Bds is { } requested)
         {
-            // ICAO Annex 10, Vol. IV, 3.1.2.6.11.2.4.1 and 3.1.2.8.4 use an all-zero field for an unserviced register.
+            // These register formats require a leading BDS code, which is zero in an unserviced reply.
             var bdsLength = requested.GetByteSize();
-            if (buff.Length >= bdsLength && buff[..bdsLength].IndexOfAnyExcept((byte)0) < 0)
+            if (requested is Bds10 or Bds20 or Bds30
+                && buff.Length >= bdsLength
+                && buff[..bdsLength].IndexOfAnyExcept((byte)0) < 0)
             {
                 requested = new BdsAny(0, 0);
             }
