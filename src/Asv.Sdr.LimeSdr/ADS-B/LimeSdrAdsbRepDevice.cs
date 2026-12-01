@@ -16,7 +16,22 @@ public class LimeSdrDeviceConfig
     
     public SignalThreshold[] SignalLevels { get; set; } = [];
     public double RxLevelOffset { get; set; }
-    public uint TxLevelOffset { get; set; }
+
+    /// <summary>TX gain calibration offset in dB, before hardware gain quantization.</summary>
+    public double TxLevelOffset
+    {
+        get;
+        set
+        {
+            if (!double.IsFinite(value))
+            {
+                throw new ArgumentOutOfRangeException(nameof(TxLevelOffset),
+                    value, "TX level offset must be finite.");
+            }
+
+            field = value;
+        }
+    }
 
     /// <summary>
     /// Common IFR6000 RX/TX path loss in dB between the LimeSDR ports and the
