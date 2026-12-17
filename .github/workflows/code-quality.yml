@@ -11,6 +11,7 @@ on:
 
 permissions:
   contents: read
+  packages: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -24,7 +25,10 @@ jobs:
       - uses: actions/setup-dotnet@v4
         with:
           dotnet-version: '10.0.x'
+          source-url: https://nuget.pkg.github.com/asv-soft/index.json
       - name: Restore
+        env:
+          NUGET_AUTH_TOKEN: ${{ github.token }}
         run: dotnet restore src/Asv.Sdr.slnx
       - name: Build Release
         run: dotnet build src/Asv.Sdr.slnx -c Release --no-restore -p:GeneratePackageOnBuild=false
