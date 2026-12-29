@@ -1,6 +1,6 @@
 <Project>
   <PropertyGroup>
-    <ProductVersion>1.7.15-dev.2</ProductVersion>
+    <ProductVersion>2.0.0-rc.1</ProductVersion>
     <TargetFramework>net10.0</TargetFramework>
     <FileVersion>$(ProductVersion)</FileVersion>
     <Version>$(ProductVersion)</Version>
@@ -15,6 +15,6 @@
     <Nullable>enable</Nullable>
     <TreatWarningsAsErrors>false</TreatWarningsAsErrors>
     <GeneratePackageOnBuild>true</GeneratePackageOnBuild>
-    <AsvCommonVersion>3.7.5-dev.0</AsvCommonVersion>
+    <AsvCommonVersion>3.8.0-rc.1</AsvCommonVersion>
   </PropertyGroup>
 </Project>
