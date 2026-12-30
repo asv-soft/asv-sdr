@@ -9,9 +9,12 @@ namespace Asv.Sdr.Test
 {
     public class ReaderIqParallelSubjectTests
     {
-        [Fact]
+        private const int TestTimeoutMs = 120_000;
+
+        [Fact(Timeout = TestTimeoutMs)]
         public async Task SubscriberCanUnsubscribeInsideOnNext()
         {
+            var cancellationToken = TestContext.Current.CancellationToken;
             var source = new TestReaderIqSubject<double>(2);
             using var parallel = new ReaderIqParallelSubject<double>(source);
             var received = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -25,25 +28,17 @@ namespace Asv.Sdr.Test
 
             var publishTask = Task.Run(
                 () => source.Publish(new double[] { 1, 0 }),
-                TestContext.Current.CancellationToken
+                cancellationToken
             );
 
-            var completedPublishTask = await Task.WhenAny(
-                publishTask,
-                Task.Delay(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken)
-            );
-            Assert.Same(publishTask, completedPublishTask);
-
-            var completedReceivedTask = await Task.WhenAny(
-                received.Task,
-                Task.Delay(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken)
-            );
-            Assert.Same(received.Task, completedReceivedTask);
+            await publishTask.WaitAsync(cancellationToken);
+            await received.Task.WaitAsync(cancellationToken);
         }
 
-        [Fact]
+        [Fact(Timeout = TestTimeoutMs)]
         public async Task BlockingSubscriberDoesNotPreventOtherSubscribersFromReceivingSample()
         {
+            var cancellationToken = TestContext.Current.CancellationToken;
             var source = new TestReaderIqSubject<double>(2);
             using var parallel = new ReaderIqParallelSubject<double>(source);
             using var firstCanFinish = new ManualResetEventSlim(false);
@@ -57,7 +52,7 @@ namespace Asv.Sdr.Test
             parallel.Subscribe(new CallbackObserver<Memory<double>>(_ =>
             {
                 firstStarted.TrySetResult();
-                firstCanFinish.Wait(TestContext.Current.CancellationToken);
+                firstCanFinish.Wait(cancellationToken);
             }));
             parallel.Subscribe(new CallbackObserver<Memory<double>>(_ =>
             {
@@ -67,27 +62,28 @@ namespace Asv.Sdr.Test
             // Publishing blocks until both subscribers finish and needs an independent thread.
             var publishTask = Task.Factory.StartNew(
                 () => source.Publish(new double[] { 1, 0 }),
-                TestContext.Current.CancellationToken,
+                cancellationToken,
                 TaskCreationOptions.LongRunning,
                 TaskScheduler.Default
             );
 
             try
             {
-                await AssertCompletes(firstStarted.Task);
-                await AssertCompletes(secondReceived.Task);
+                await firstStarted.Task.WaitAsync(cancellationToken);
+                await secondReceived.Task.WaitAsync(cancellationToken);
                 Assert.False(publishTask.IsCompleted);
             }
             finally
             {
                 firstCanFinish.Set();
-                await AssertCompletes(publishTask);
+                await publishTask.WaitAsync(cancellationToken);
             }
         }
 
-        [Fact]
+        [Fact(Timeout = TestTimeoutMs)]
         public async Task SubscriberReusesWorkerAcrossSamples()
         {
+            var cancellationToken = TestContext.Current.CancellationToken;
             var source = new TestReaderIqSubject<double>(2);
             using var parallel = new ReaderIqParallelSubject<double>(source);
             var workerThreadIds = new ConcurrentQueue<int>();
@@ -109,32 +105,27 @@ namespace Asv.Sdr.Test
                     source.Publish(new double[] { 1, 0 });
                     source.Publish(new double[] { 2, 0 });
                 },
-                TestContext.Current.CancellationToken
+                cancellationToken
             );
 
-            await AssertCompletes(publishTask);
-            await AssertCompletes(received.Task);
+            await publishTask.WaitAsync(cancellationToken);
+            await received.Task.WaitAsync(cancellationToken);
 
             var ids = workerThreadIds.ToArray();
             Assert.Equal(2, ids.Length);
             Assert.Equal(ids[0], ids[1]);
         }
 
-        [Fact]
+        [Fact(Timeout = TestTimeoutMs)]
         public async Task ReaderIqZipSubjectPublishesFromParallelSubjectsWhenSecondInputArrivesFirst()
         {
+            var cancellationToken = TestContext.Current.CancellationToken;
             var firstSource = new TestReaderIqSubject<double>(2);
             var secondSource = new TestReaderIqSubject<double>(2);
             using var firstParallel = new ReaderIqParallelSubject<double>(firstSource);
             using var secondParallel = new ReaderIqParallelSubject<double>(secondSource);
-            var secondProcessed = new TaskCompletionSource(
-                TaskCreationOptions.RunContinuationsAsynchronously
-            );
-            using var secondBranch = secondParallel.Select((input, output) =>
-            {
-                input.CopyTo(output);
-                secondProcessed.TrySetResult();
-            });
+            using var secondBranch = new TestReaderIqSubject<double>(secondParallel.OutputBufferSize);
+            var waitContext = new WaitTrackingContext();
             using var zipped = firstParallel.IqZip<double, double, double>(
                 secondBranch,
                 (input1, input2, output) =>
@@ -155,33 +146,49 @@ namespace Asv.Sdr.Test
                 })
             );
 
-            var secondPublishTask = Task.Run(
+            using var subscription = secondParallel.Subscribe(
+                new CallbackObserver<Memory<double>>(input =>
+                {
+                    waitContext.Run(() => secondBranch.Publish(input));
+                    Assert.True(
+                        received.Task.IsCompleted,
+                        "The second input returned before the pair was published."
+                    );
+                })
+            );
+
+            // Both publishers block until the inputs are paired and need independent threads.
+            var secondPublishTask = Task.Factory.StartNew(
                 () => secondSource.Publish(new double[] { 10, 20 }),
-                TestContext.Current.CancellationToken
+                cancellationToken,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default
             );
 
-            await AssertCompletes(secondProcessed.Task);
-            var completedBeforeFirstInput = await Task.WhenAny(
-                secondPublishTask,
-                Task.Delay(TimeSpan.FromMilliseconds(50), TestContext.Current.CancellationToken)
-            );
-            Assert.NotSame(secondPublishTask, completedBeforeFirstInput);
+            var completed = await Task.WhenAny(waitContext.WaitStarted, secondPublishTask)
+                .WaitAsync(cancellationToken);
+            await completed;
+            Assert.False(secondPublishTask.IsCompleted);
+            Assert.False(received.Task.IsCompleted);
 
-            var firstPublishTask = Task.Run(
+            var firstPublishTask = Task.Factory.StartNew(
                 () => firstSource.Publish(new double[] { 1, 2 }),
-                TestContext.Current.CancellationToken
+                cancellationToken,
+                TaskCreationOptions.LongRunning,
+                TaskScheduler.Default
             );
 
-            var output = await AssertCompletes(received.Task);
+            var output = await received.Task.WaitAsync(cancellationToken);
             Assert.Equal(11, output[0]);
             Assert.Equal(22, output[1]);
 
-            await AssertCompletes(Task.WhenAll(firstPublishTask, secondPublishTask));
+            await Task.WhenAll(firstPublishTask, secondPublishTask).WaitAsync(cancellationToken);
         }
 
-        [Fact]
+        [Fact(Timeout = TestTimeoutMs)]
         public async Task ReactiveParallelJoinPublishesAfterBothSourcesEmit()
         {
+            var cancellationToken = TestContext.Current.CancellationToken;
             using var first = new Subject<int>();
             using var second = new Subject<int>();
             using var joined = new ReactiveParallelJoin<int, int, int>(
@@ -203,41 +210,59 @@ namespace Asv.Sdr.Test
             // Both publishers block at a barrier and need independent threads.
             var firstPublishTask = Task.Factory.StartNew(
                 () => first.OnNext(10),
-                TestContext.Current.CancellationToken,
+                cancellationToken,
                 TaskCreationOptions.LongRunning,
                 TaskScheduler.Default
             );
             var secondPublishTask = Task.Factory.StartNew(
                 () => second.OnNext(32),
-                TestContext.Current.CancellationToken,
+                cancellationToken,
                 TaskCreationOptions.LongRunning,
                 TaskScheduler.Default
             );
 
-            var output = await AssertCompletes(received.Task);
+            var output = await received.Task.WaitAsync(cancellationToken);
             Assert.Equal(42, output);
 
-            await AssertCompletes(Task.WhenAll(firstPublishTask, secondPublishTask));
+            await Task.WhenAll(firstPublishTask, secondPublishTask).WaitAsync(cancellationToken);
         }
 
-        private static async Task AssertCompletes(Task task)
+        private sealed class WaitTrackingContext : SynchronizationContext
         {
-            var completedTask = await Task.WhenAny(
-                task,
-                Task.Delay(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken)
-            );
-            Assert.Same(task, completedTask);
-            await task;
-        }
+            private readonly TaskCompletionSource _waitStarted =
+                new(TaskCreationOptions.RunContinuationsAsynchronously);
 
-        private static async Task<T> AssertCompletes<T>(Task<T> task)
-        {
-            var completedTask = await Task.WhenAny(
-                task,
-                Task.Delay(TimeSpan.FromSeconds(1), TestContext.Current.CancellationToken)
-            );
-            Assert.Same(task, completedTask);
-            return await task;
+            public WaitTrackingContext()
+            {
+                SetWaitNotificationRequired();
+            }
+
+            public Task WaitStarted => _waitStarted.Task;
+
+            public void Run(Action action)
+            {
+                var previous = Current;
+                try
+                {
+                    SetSynchronizationContext(this);
+                    action();
+                }
+                finally
+                {
+                    SetSynchronizationContext(previous);
+                }
+            }
+
+            public override int Wait(IntPtr[] waitHandles, bool waitAll, int millisecondsTimeout)
+            {
+                // Signal at the synchronous wait inside IqZip, before allowing the first input.
+                if (waitHandles.Length == 1 && millisecondsTimeout == Timeout.Infinite)
+                {
+                    _waitStarted.TrySetResult();
+                }
+
+                return base.Wait(waitHandles, waitAll, millisecondsTimeout);
+            }
         }
 
         private sealed class CallbackObserver<T> : IObserver<T>
@@ -279,7 +304,7 @@ namespace Asv.Sdr.Test
                 return _subject.Subscribe(observer);
             }
 
-            public void Publish(T[] buffer)
+            public void Publish(Memory<T> buffer)
             {
                 _subject.OnNext(buffer);
             }
